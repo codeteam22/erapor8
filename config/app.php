@@ -17,6 +17,8 @@ return [
     'version' => env('APP_VERSION', '8.0.0'),
     'registration' => env('APP_REGISTRATION', FALSE),
     'github_token' => env('APP_GITHUB_TOKEN', ''),
+    // Repo GitHub untuk halaman Changelog/Cek Pembaharuan (pemilik/nama). Kosong = dari remote origin git, lalu eraporsmk/erapor8.
+    'github_repo' => env('APP_GITHUB_REPO', ''),
 
     /*
     |--------------------------------------------------------------------------

@@ -984,20 +984,31 @@ class SettingController extends Controller
         ];
         return response()->json($data);
     }
+    /**
+     * Tab Github di halaman Changelog: daftar commit dari repo yang dipakai e-Rapor ini (lihat github_repo()).
+     * Hasil disimpan 10 menit: tanpa token GitHub hanya mengizinkan 60 permintaan/jam per IP (satu VPS bisa berisi
+     * beberapa e-Rapor). Jawaban gagal (mis. kuota habis) tidak disimpan.
+     */
     public function github(){
         try {
-            $url = 'https://api.github.com/repos/eraporsmk/erapor8/commits';
-            $response = Http::withOptions([
-                'verify' => false,
-            ])->withToken(config('app.github_token'))->get($url, [
-                'page' => request()->page,
-                'per_page' => request()->per_page,
-            ]);
-            $data = [
-                'data' => $response->json(),
-                'headers' => $response->headers(),
+            $repo = github_repo();
+            $page = max(1, (int) request()->page);
+            $perPage = min(100, max(1, (int) (request()->per_page ?: 10)));
+            $kunci = 'github-commits:'.$repo.':'.$page.':'.$perPage;
+            $hasil = Cache::get($kunci);
+            if (!$hasil) {
+                $response = github_get('/commits', ['page' => $page, 'per_page' => $perPage]);
+                $hasil = ['data' => $response->json(), 'headers' => $response->headers()];
+                if ($response->successful()) {
+                    Cache::put($kunci, $hasil, now()->addMinutes(10));
+                } else {
+                    $hasil['data'] = [];
+                    $hasil['message'] = 'GitHub: '.($response->json('message') ?? 'HTTP '.$response->status());
+                }
+            }
+            $data = $hasil + [
                 'activeTab' => request()->activeTab,
-                'url' => $url,
+                'url' => 'https://github.com/'.$repo,
                 'lastPullDate' => $this->getLastPulldate(),
             ];
         } catch (\Throwable $th) {

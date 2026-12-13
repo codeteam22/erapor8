@@ -409,22 +409,61 @@ function keterangan_ukk($n, $lang = 'ID')
     return $predikat;
 }
 function get_current_git_commit( $branch='main' ) {
-  // Folder .git di server dimiliki root (deploy via git pull root) → tak terbaca oleh PHP-FPM. Dulu = error 500
-  // di halaman Cek Pembaharuan; kini dianggap "tidak diketahui".
-  $path = base_path(sprintf( '.git/refs/heads/%s', $branch ));
-  if ( is_readable($path) && $hash = @file_get_contents($path) ) {
-    return trim($hash);
-  } else {
+  // Folder .git bisa tak terbaca oleh PHP-FPM (mis. dimiliki root / izin folder tanpa x) → dianggap "tidak diketahui".
+  // Commit dibaca dari .git/HEAD (cabang apa pun), lalu berkas ref atau packed-refs.
+  $git = base_path('.git');
+  $head = @file_get_contents($git.'/HEAD');
+  if (!$head) {
     return false;
   }
+  $head = trim($head);
+  if (!str_starts_with($head, 'ref: ')) {
+    return $head; // detached HEAD: isinya langsung hash
+  }
+  $ref = substr($head, 5);
+  if ($hash = @file_get_contents($git.'/'.$ref)) {
+    return trim($hash);
+  }
+  foreach (@file($git.'/packed-refs', FILE_IGNORE_NEW_LINES) ?: [] as $baris) {
+    if (str_ends_with($baris, ' '.$ref)) {
+      return strtok($baris, ' ');
+    }
+  }
+  return false;
+}
+/**
+ * Repo GitHub yang dipakai e-Rapor ini (format pemilik/nama), untuk halaman Changelog & Cek Pembaharuan:
+ * APP_GITHUB_REPO di .env → URL remote "origin" di .git/config → eraporsmk/erapor8 (resmi).
+ */
+function github_repo(): string {
+    if ($repo = trim((string) config('app.github_repo'))) {
+        return $repo;
+    }
+    $config = @file_get_contents(base_path('.git/config'));
+    if ($config && preg_match('/\[remote "origin"\][^\[]*?url\s*=\s*\S*github\.com[:\/]([\w.\-]+\/[\w.\-]+?)(?:\.git)?\s*$/m', $config, $m)) {
+        return $m[1];
+    }
+    return 'eraporsmk/erapor8';
+}
+/**
+ * GET ke API GitHub. Token (APP_GITHUB_TOKEN) hanya dipakai bila diisi; bila token ditolak (kedaluwarsa/salah,
+ * "Bad credentials") permintaan diulang TANPA token, supaya halaman tetap tampil.
+ */
+function github_get(string $path, array $query = []) {
+    $url = 'https://api.github.com/repos/'.github_repo().$path;
+    $http = fn () => Http::withOptions(['verify' => false])->timeout(15)->withHeaders(['Accept' => 'application/vnd.github+json']);
+    $token = trim((string) config('app.github_token'));
+    if ($token !== '') {
+        $response = $http()->withToken($token)->get($url, $query);
+        if ($response->status() !== 401) {
+            return $response;
+        }
+    }
+    return $http()->get($url, $query);
 }
 function getLastCommit(){
-    $url = 'https://api.github.com/repos/eraporsmk/erapor8';
     try {
-        $response = Http::withOptions([
-            'verify' => false,
-        ])->withToken(config('app.github_token'))->get($url);
-        $result = $response->object();
+        $result = github_get('')->object();
         $pushed_at = Carbon::parse($result->pushed_at)->format('Y-m-d H:i:s');
     } catch (\Throwable $th) {
         $pushed_at = NULL;
@@ -432,12 +471,12 @@ function getLastCommit(){
     return $pushed_at;
 }
 function getCurrentHead(){
-    $url = 'https://api.github.com/repos/eraporsmk/erapor8/commits/'.get_current_git_commit();
     try {
-        $response = Http::withOptions([
-            'verify' => false,
-        ])->withToken(config('app.github_token'))->get($url);
-        $result = $response->object();
+        $commit = get_current_git_commit();
+        if (!$commit) {
+            return NULL;
+        }
+        $result = github_get('/commits/'.$commit)->object();
         $pushed_at = Carbon::parse($result->commit->author->date)->format('Y-m-d H:i:s');
     } catch (\Throwable $th) {
         $pushed_at = NULL;
