@@ -43,6 +43,7 @@ declare module 'vue-router/auto-routes' {
     'nilai-akademik-nilai-sikap-input-nilai': RouteRecordInfo<'nilai-akademik-nilai-sikap-input-nilai', '/nilai-akademik/nilai-sikap/input-nilai', Record<never, never>, Record<never, never>>,
     'not-authorized': RouteRecordInfo<'not-authorized', '/not-authorized', Record<never, never>, Record<never, never>>,
     'pengaturan-backup-restore': RouteRecordInfo<'pengaturan-backup-restore', '/pengaturan/backup-restore', Record<never, never>, Record<never, never>>,
+    'pengaturan-kesehatan-log': RouteRecordInfo<'pengaturan-kesehatan-log', '/pengaturan/kesehatan-log', Record<never, never>, Record<never, never>>,
     'pengaturan-pengguna': RouteRecordInfo<'pengaturan-pengguna', '/pengaturan/pengguna', Record<never, never>, Record<never, never>>,
     'pengaturan-tanda-tangan-wali-kelas': RouteRecordInfo<'pengaturan-tanda-tangan-wali-kelas', '/pengaturan/tanda-tangan-wali-kelas', Record<never, never>, Record<never, never>>,
     'pengaturan-umum': RouteRecordInfo<'pengaturan-umum', '/pengaturan/umum', Record<never, never>, Record<never, never>>,
