@@ -33,6 +33,9 @@ use Illuminate\Support\Str;
  */
 class KirimNilaiDapodikController extends Controller
 {
+    /** Lama maksimal satu panggilan kirim mengirim nilai; aman di bawah request_terminate_timeout 60 dtk. */
+    protected int $batasDetik = 40;
+
     /** GET api/kirim-nilai-dapodik — pengaturan koneksi tersimpan + ringkasan kiriman per rombel. */
     public function index()
     {
@@ -62,6 +65,9 @@ class KirimNilaiDapodikController extends Controller
                     'mapel' => $baris->count(),
                     'matev' => $baris->whereNotNull('id_evaluasi')->count(),
                     'matev_terkirim' => $baris->where('matev_status', 1)->count(),
+                    // Mapel bernilai yang belum punya mata evaluasi → halaman membuatnya dulu sebelum mengirim.
+                    'matev_kurang' => $baris->filter(fn ($m) => $m->nilai_total > 0 && !$m->id_evaluasi)->count(),
+                    'mapel_tanpa_nilai' => $baris->filter(fn ($m) => (int) $m->nilai_total === 0)->count(),
                     'nilai_total' => $total,
                     'nilai_terkirim' => $sama,
                     'nilai_berubah' => $berubah,
@@ -202,7 +208,7 @@ class KirimNilaiDapodikController extends Controller
             LEFT JOIN dapodik_kirim_nilai l ON l.id_evaluasi = m.id_evaluasi AND l.anggota_rombel_id = n.anggota_rombel_id
             WHERE p.rombongan_belajar_id = ? AND (l.nilai IS NULL OR l.nilai <> n.nilai)
             ORDER BY pd.nama
-        ", [$sekolahId, $rombelId]))->groupBy('pembelajaran_id');
+        ", [$sekolahId, $semester->semester_id, $rombelId]))->groupBy('pembelajaran_id');
 
         return response()->json([
             'rombongan_belajar_id' => $rombel->rombongan_belajar_id,
@@ -258,6 +264,15 @@ class KirimNilaiDapodikController extends Controller
         $pembelajaran = Pembelajaran::where('sekolah_id', $sekolahId)
             ->where('semester_id', $semester->semester_id)
             ->findOrFail((string) request()->input('pembelajaran_id'));
+        // Mapel tanpa nilai (mis. agama yang tidak punya siswa) tidak dikirim: mata evaluasi kosong tidak berguna,
+        // dan pembelajaran semacam ini sering sudah dihapus di Dapodik sehingga ditolak (foreign key).
+        $adaNilai = DB::selectOne("SELECT COUNT(*) AS n FROM ({$this->sqlNilai()}) n WHERE n.pembelajaran_id = ?",
+            [$sekolahId, $semester->semester_id, $pembelajaran->pembelajaran_id])->n;
+        if (!$adaNilai) {
+            return response()->json(['ok' => true, 'mapel' => $pembelajaran->nama_mata_pelajaran, 'dikirim' => 0, 'gagal' => 0,
+                'sisa' => 0, 'lewati' => 0, 'dilewati' => 0, 'tanpa_nilai' => true, 'pesan' => null, 'saran' => null]);
+        }
+
         $matev = DB::selectOne("SELECT * FROM ({$this->sqlMatev()}) m WHERE m.pembelajaran_id = ?", [$pembelajaran->pembelajaran_id]);
         if (!$matev) {
             return response()->json(['message' => 'Mata evaluasi '.$pembelajaran->nama_mata_pelajaran.' belum dibuat. Klik Kirim pada kelasnya untuk membuatnya otomatis.'], 422);
@@ -281,13 +296,22 @@ class KirimNilaiDapodikController extends Controller
         try {
             $response = $http()->post($url.'/WebService/postMatevRapor'.$query, $kirimMatev);
         } catch (\Throwable $e) {
-            return response()->json(['message' => 'Dapodik tidak bisa dihubungi: '.$e->getMessage(), 'saran' => $this->saran('koneksi', $url)], 422);
+            return response()->json(['message' => 'Dapodik tidak bisa dihubungi: '.$e->getMessage(),
+                'saran' => $this->saran('koneksi', $url), 'jenis' => 'koneksi'], 422);
         }
         $body = $this->bacaJson($response);
         if (!$response->successful() || !($body->success ?? false)) {
             $pesan = $this->pesanDapodik($response, $body) ?: 'Mata evaluasi ditolak Dapodik (HTTP '.$response->status().').';
+            // jenis=koneksi (IP/token/HTTP 401/403): mapel lain pasti gagal juga → halaman berhenti.
+            // jenis=mapel: hanya mapel ini yang ditolak (mis. pembelajaran sudah tidak ada di Dapodik) → lanjut.
+            $global = in_array($response->status(), [401, 403], true) || preg_match('/\bip\b|token|unauthor/i', $pesan);
 
-            return response()->json(['message' => $pesan, 'saran' => $this->saran($pesan, $url)], 422);
+            return response()->json([
+                'message' => $this->pesanRamah($pesan),
+                'teknis' => $pesan,
+                'saran' => $this->saran($pesan, $url),
+                'jenis' => $global ? 'koneksi' : 'mapel',
+            ], 422);
         }
         DB::table('dapodik.matev_rapor')->where('id_evaluasi', $matev['id_evaluasi'])->update(['status' => 1]);
 
@@ -297,14 +321,26 @@ class KirimNilaiDapodikController extends Controller
             FROM ({$this->sqlNilai()}) n
             LEFT JOIN dapodik_kirim_nilai l ON l.id_evaluasi = ? AND l.anggota_rombel_id = n.anggota_rombel_id
             WHERE n.pembelajaran_id = ?
-        ", [$sekolahId, $matev['id_evaluasi'], $pembelajaran->pembelajaran_id]));
-        $kirim = request()->boolean('semua') ? $nilai : $nilai->filter(fn ($n) => $n->nilai_kirim === null || (int) $n->nilai_kirim !== (int) $n->nilai);
+            ORDER BY n.anggota_rombel_id
+        ", [$sekolahId, $semester->semester_id, $matev['id_evaluasi'], $pembelajaran->pembelajaran_id]));
+        $berbeda = fn ($n) => $n->nilai_kirim === null || (int) $n->nilai_kirim !== (int) $n->nilai;
+        // Panggilan lanjutan (sisa > 0): mode perubahan otomatis melanjutkan karena yang sudah terkirim tidak lagi
+        // berbeda; mode semua melanjutkan dari urutan ke-"lewati" (urutan tetap: anggota_rombel_id).
+        $lewati = request()->boolean('semua') ? max(0, (int) request()->input('lewati')) : 0;
+        $kirim = request()->boolean('semua') ? $nilai->slice($lewati)->values() : $nilai->filter($berbeda)->values();
 
         $berhasil = [];
         $gagal = 0;
         $pesanGagal = null;
         $terputus = false;
-        foreach ($kirim as $n) {
+        $sisa = 0;
+        $batas = microtime(true) + $this->batasDetik;
+        foreach ($kirim as $i => $n) {
+            // Berhenti rapi sebelum batas waktu PHP-FPM (60 dtk di VPS); halaman memanggil lagi untuk sisanya.
+            if ($i > 0 && microtime(true) > $batas) {
+                $sisa = $kirim->count() - $i;
+                break;
+            }
             $now = Carbon::now()->timezone('UTC');
             try {
                 $res = $http()->post($url.'/WebService/postNilai'.$query.'&table=rapor', [
@@ -329,7 +365,7 @@ class KirimNilaiDapodikController extends Controller
                 $berhasil[] = $n;
             } else {
                 $gagal++;
-                $pesanGagal ??= $this->pesanDapodik($res, $hasil) ?: 'HTTP '.$res->status();
+                $pesanGagal ??= $this->pesanRamah($this->pesanDapodik($res, $hasil) ?: 'HTTP '.$res->status());
             }
         }
         $this->catat($berhasil, $matev, $pembelajaran, $sekolahId, $semester->semester_id);
@@ -339,6 +375,8 @@ class KirimNilaiDapodikController extends Controller
             'mapel' => $pembelajaran->nama_mata_pelajaran,
             'dikirim' => count($berhasil),
             'gagal' => $gagal,
+            'sisa' => $sisa,
+            'lewati' => $lewati + count($berhasil) + $gagal,
             'dilewati' => $nilai->count() - $kirim->count(),
             'pesan' => $pesanGagal,
             'saran' => $pesanGagal ? $this->saran($terputus ? 'koneksi' : $pesanGagal, $url) : null,
@@ -381,7 +419,7 @@ class KirimNilaiDapodikController extends Controller
     private function ringkasanMapel(string $sekolahId, string $semesterId, ?string $rombelId = null): array
     {
         $saringRombel = $rombelId ? 'AND p.rombongan_belajar_id = ?' : '';
-        $param = [$sekolahId, $sekolahId, $semesterId];
+        $param = [$sekolahId, $semesterId, $sekolahId, $semesterId];
         if ($rombelId) {
             $param[] = $rombelId;
         }
@@ -418,7 +456,8 @@ class KirimNilaiDapodikController extends Controller
     }
 
     /**
-     * Nilai rapor sekarang, satu per (pembelajaran, siswa). Butuh 1 parameter: sekolah_id.
+     * Nilai rapor sekarang, satu per (pembelajaran, siswa). Butuh 2 parameter: sekolah_id, semester_id (disaring di
+     * dalam subkueri supaya nilai semester lain tidak ikut dibaca).
      * Kompetensi sama dengan cara lama: nilai pengetahuan (1) bila mapel itu punya, selain itu Kurikulum Merdeka (4).
      * Siswa yang sudah keluar rombel (anggota_rombel terhapus) tidak dikirim.
      */
@@ -428,7 +467,7 @@ class KirimNilaiDapodikController extends Controller
                 n.nilai_akhir_id, n.pembelajaran_id, n.anggota_rombel_id, n.nilai
             FROM nilai_akhir n
             JOIN anggota_rombel ar ON ar.anggota_rombel_id = n.anggota_rombel_id AND ar.deleted_at IS NULL
-            WHERE n.sekolah_id = ? AND n.deleted_at IS NULL
+            WHERE n.sekolah_id = ? AND ar.semester_id = ? AND n.deleted_at IS NULL
                 AND n.kompetensi_id = CASE WHEN EXISTS (
                     SELECT 1 FROM nilai_akhir k
                     WHERE k.pembelajaran_id = n.pembelajaran_id AND k.kompetensi_id = 1 AND k.deleted_at IS NULL
@@ -448,7 +487,8 @@ class KirimNilaiDapodikController extends Controller
         if (!$tercatat) {
             return $r['matev_terkirim'] > 0 ? 'lama' : 'belum';
         }
-        if ($r['nilai_berubah'] > 0 || $r['nilai_baru'] > 0 || $r['matev'] < $r['mapel']) {
+        // Mapel tanpa nilai tidak dikirim, jadi tidak dihitung sebagai perubahan.
+        if ($r['nilai_berubah'] > 0 || $r['nilai_baru'] > 0) {
             return 'berubah';
         }
 
@@ -518,12 +558,35 @@ class KirimNilaiDapodikController extends Controller
         return null;
     }
 
+    /** Galat basis data Dapodik yang umum → kalimat yang dimengerti operator. Selain itu pesan apa adanya. */
+    private function pesanRamah(string $pesan): string
+    {
+        $p = Str::lower($pesan);
+        if (str_contains($p, 'foreign key') && str_contains($p, 'pembelajaran')) {
+            return 'Pembelajaran ini tidak ditemukan di Dapodik (kemungkinan sudah dihapus atau diganti di Dapodik).';
+        }
+        if (str_contains($p, 'foreign key') && str_contains($p, 'rombongan_belajar')) {
+            return 'Rombongan belajar ini tidak ditemukan di Dapodik (kemungkinan sudah dihapus atau diganti di Dapodik).';
+        }
+        if (str_contains($p, 'foreign key') && str_contains($p, 'anggota_rombel')) {
+            return 'Ada siswa yang tidak terdaftar di rombel ini menurut Dapodik.';
+        }
+
+        return $pesan;
+    }
+
     /** Saran perbaikan dalam bahasa sehari-hari, ditebak dari pesan galat. */
     private function saran(string $pesan, string $url): array
     {
         $p = Str::lower($pesan);
         $lokal = in_array(parse_url($url, PHP_URL_HOST), ['localhost', '127.0.0.1'], true);
-        if (str_contains($p, 'ip')) {
+        if (str_contains($p, 'foreign key')) {
+            return [
+                'Data di e-Rapor sudah tidak sama dengan Dapodik. Jalankan Sinkronisasi → Ambil Data Dapodik terlebih dahulu, lalu kirim lagi.',
+                'Bila pembelajaran/rombel ini memang sudah dihapus di Dapodik, hapus atau perbaiki juga di e-Rapor.',
+            ];
+        }
+        if (preg_match('/\bip\b/', $p)) {
             return [
                 'Dapodik mencocokkan IP KOMPUTER/SERVER e-Rapor yang mengirim permintaan, bukan alamat yang Anda buka di browser.',
                 $lokal

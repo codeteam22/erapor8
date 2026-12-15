@@ -161,8 +161,8 @@ const lihatRincian = async r => {
   await muatRincian()
 }
 const statusMapel = m => {
-  if (!m.id_evaluasi) return { warna: 'secondary', teks: 'Matev belum dibuat' }
-  if (!m.nilai_total) return { warna: 'secondary', teks: 'Belum ada nilai' }
+  if (!m.nilai_total) return { warna: 'secondary', teks: 'Tanpa nilai (tidak dikirim)' }
+  if (!m.id_evaluasi) return { warna: 'error', teks: 'Belum dikirim' }
   if (!m.nilai_terkirim && !m.nilai_berubah) return { warna: 'error', teks: 'Belum dikirim' }
   if (m.nilai_baru || m.nilai_berubah) return { warna: 'warning', teks: 'Ada perubahan' }
 
@@ -191,7 +191,7 @@ const kirimKelas = async (r, semua, hanyaMapel = null) => {
   const kelas = reactive({ nama: r.nama, tahap: 'Menyiapkan…', mapel: [] })
   proses.value.kelas.push(kelas)
   try {
-    if (r.matev < r.mapel) {
+    if (r.matev_kurang > 0) {
       kelas.tahap = 'Membuat mata evaluasi…'
       await $api('/sinkronisasi/matev-rapor', {
         method: 'POST',
@@ -202,9 +202,9 @@ const kirimKelas = async (r, semua, hanyaMapel = null) => {
     const detail = await $api('/kirim-nilai-dapodik/rombel', {
       query: { rombongan_belajar_id: r.rombongan_belajar_id, semester_id: $semester.semester_id },
     })
-    const target = detail.mapel.filter(m => (hanyaMapel ? m.pembelajaran_id === hanyaMapel
-      : semua ? m.nilai_total > 0 || !m.matev_status
-        : m.nilai_baru + m.nilai_berubah > 0 || !m.matev_status))
+    // Mapel tanpa nilai tidak dikirim (mata evaluasi kosong tidak berguna & sering ditolak Dapodik).
+    const target = detail.mapel.filter(m => m.nilai_total > 0 && (hanyaMapel ? m.pembelajaran_id === hanyaMapel
+      : semua || m.nilai_baru + m.nilai_berubah > 0))
     kelas.mapel = target.map(m => ({ id: m.pembelajaran_id, nama: m.nama, ada_matev: !!m.id_evaluasi, status: 'menunggu', dikirim: 0, pesan: '' }))
     if (!kelas.mapel.length) {
       kelas.tahap = 'Tidak ada perubahan untuk dikirim.'
@@ -224,21 +224,39 @@ const kirimKelas = async (r, semua, hanyaMapel = null) => {
       }
       m.status = 'proses'
       try {
-        const res = await $api('/kirim-nilai-dapodik/kirim', {
-          method: 'POST',
-          body: { pembelajaran_id: m.id, semua, semester_id: $semester.semester_id },
-        })
+        // Server berhenti sendiri sebelum batas waktu PHP; selama masih ada sisa, panggil lagi. Mode semua
+        // melanjutkan dari urutan "lewati"; mode perubahan otomatis melewati yang sudah terkirim.
+        let res
+        let lewati = 0
+        let dikirim = 0
+        do {
+          res = await $api('/kirim-nilai-dapodik/kirim', {
+            method: 'POST',
+            body: { pembelajaran_id: m.id, semua, lewati, semester_id: $semester.semester_id },
+          })
+          lewati = res.lewati
+          dikirim += res.dikirim
+          m.dikirim = dikirim
+          if (res.sisa) m.pesan = `${dikirim} nilai terkirim, melanjutkan ${res.sisa} lagi…`
+        } while (res.sisa > 0 && res.dikirim > 0 && !proses.value.berhenti)
+        res.dikirim = dikirim
         m.dikirim = res.dikirim
         m.status = res.ok ? (res.dikirim ? 'ok' : 'lewat') : 'gagal'
         m.pesan = res.ok ? (res.dikirim ? `${res.dikirim} nilai terkirim` : 'Mata evaluasi terkirim, nilai tidak berubah')
           : `${res.dikirim} terkirim, ${res.gagal} gagal: ${res.pesan}`
         if (!res.ok && res.saran) proses.value.galat = { pesan: res.pesan, saran: res.saran }
+        if (res.ok && res.sisa > 0) {
+          m.status = 'batal'
+          m.pesan = `${dikirim} nilai terkirim, ${res.sisa} belum (dihentikan). Klik Kirim Ulang untuk melanjutkan.`
+        }
       } catch (error) {
-        // Ditolak di tingkat mata evaluasi (mis. IP/token salah) → mapel berikutnya pasti gagal juga: berhenti.
+        const info = error?.response?._data || error?.data || {}
         m.status = 'gagal'
         m.pesan = pesanGalat(error, 'Gagal mengirim.')
-        proses.value.galat = { pesan: m.pesan, saran: error?.response?._data?.saran || error?.data?.saran }
-        proses.value.berhenti = true
+        proses.value.galat = { pesan: `${m.nama}: ${m.pesan}`, saran: info.saran, teknis: info.teknis }
+        // jenis=mapel: hanya mapel ini yang ditolak (mis. sudah dihapus di Dapodik) → lanjut ke mapel berikutnya.
+        // Selain itu (koneksi/IP/token) mapel berikutnya pasti gagal juga → berhenti.
+        if (info.jenis !== 'mapel') proses.value.berhenti = true
       }
     }
     kelas.tahap = proses.value.berhenti ? 'Dihentikan.' : 'Selesai.'
@@ -657,7 +675,7 @@ const ikonLangkah = {
                   <td class="text-body-2">{{ m.terakhir || '-' }}</td>
                   <td><VChip size="small" label :color="statusMapel(m).warna">{{ statusMapel(m).teks }}</VChip></td>
                   <td class="text-end">
-                    <VBtn size="small" variant="tonal" :disabled="!adaPengaturan || proses.berjalan || !m.id_evaluasi"
+                    <VBtn size="small" variant="tonal" :disabled="!adaPengaturan || proses.berjalan || !m.nilai_total"
                       @click.stop="kirimSatuMapel(rincian.rombel, m)">
                       {{ m.nilai_terkirim || m.nilai_berubah ? 'Kirim Ulang' : 'Kirim' }}
                     </VBtn>
@@ -737,6 +755,10 @@ const ikonLangkah = {
             <ul v-if="proses.galat.saran?.length" class="mt-2 ps-4">
               <li v-for="(s, i) in proses.galat.saran" :key="i" class="mb-1">{{ s }}</li>
             </ul>
+            <details v-if="proses.galat.teknis && proses.galat.teknis !== proses.galat.pesan" class="mt-2 text-body-2">
+              <summary class="cursor-pointer">Pesan asli Dapodik</summary>
+              <div class="mt-1 rincian-teknis">{{ proses.galat.teknis }}</div>
+            </details>
           </VAlert>
         </VCardText>
         <VDivider />
