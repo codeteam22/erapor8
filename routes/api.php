@@ -11,6 +11,7 @@ use App\Http\Controllers\AnalisisNilaiController;
 use App\Http\Controllers\KetidakhadiranExcelController;
 use App\Http\Controllers\DashboardController;
 use App\Http\Controllers\SinkronisasiController;
+use App\Http\Controllers\KirimNilaiDapodikController;
 use App\Http\Controllers\PtkController;
 use App\Http\Controllers\RombelController;
 use App\Http\Controllers\PdController;
@@ -66,6 +67,13 @@ Route::group(['middleware' => 'auth:sanctum'], function () {
         Route::post('/kirim-data', [SinkronisasiController::class, 'kirim_data']);
         Route::get('/nilai-dapodik', [SinkronisasiController::class, 'nilai_dapodik']);
         Route::post('/cek-koneksi', [SinkronisasiController::class, 'cek_koneksi']);
+    });
+    // Kirim Nilai ke Dapodik versi baru (endpoint lama di atas tetap utuh untuk halaman lama).
+    Route::group(['prefix' => 'kirim-nilai-dapodik'], function () {
+        Route::get('/', [KirimNilaiDapodikController::class, 'index']);
+        Route::post('/cek-koneksi', [KirimNilaiDapodikController::class, 'cekKoneksi']);
+        Route::get('/rombel', [KirimNilaiDapodikController::class, 'rombel']);
+        Route::post('/kirim', [KirimNilaiDapodikController::class, 'kirim']);
     });
     Route::group(['prefix' => 'setting'], function () {
         Route::get('/', [SettingController::class, 'index']);
